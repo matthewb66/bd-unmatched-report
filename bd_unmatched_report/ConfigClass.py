@@ -15,12 +15,13 @@ class Config:
         self.logfile = ''
         self.output_file = 'unmatched.csv'
         self.use_ui = False
+        self.unmatched_csv = ''
         self.folders = False
         self.debug = False
         self.unmatched_files = []  # paths in scan not found in matched-files API
 
     def get_cli_args(self):
-        parser = argparse.ArgumentParser(description='Black Duck copyrights', prog='bd_copyrights')
+        parser = argparse.ArgumentParser(description='Black Duck unmatched files report', prog='bd-unmatched-report')
 
         # parser.add_argument("projfolder", nargs="?", help="Yocto project folder to analyse", default=".")
 
@@ -33,6 +34,7 @@ class Config:
         parser.add_argument("--logfile", help="Logging output file", default="")
         parser.add_argument("--output", help="Output CSV file for unmatched entries", default="unmatched.csv")
         parser.add_argument("--use_ui", help="Show interactive UI to select and license unmatched items", action='store_true')
+        parser.add_argument("--unmatched_csv", help="Read unmatched entries from CSV and add as custom components to BOM (batch mode)", default="")
 
         args = parser.parse_args()
 
@@ -45,8 +47,13 @@ class Config:
         self.logfile = args.logfile
         self.output_file = args.output
         self.use_ui = args.use_ui
+        self.unmatched_csv = args.unmatched_csv
 
         self.logger = self.setup_logger('bd-unmatched-report', loglevel)
+
+        if self.use_ui and self.unmatched_csv:
+            self.logger.error("--use_ui and --unmatched_csv cannot be used together")
+            terminate = True
     
         self.logger.debug("ARGUMENTS:")
         for arg in vars(args):
@@ -62,11 +69,12 @@ class Config:
             self.logger.error("Black Duck URL not specified")
             terminate = True
     
-        if args.project != "" and args.version != "":
+        if args.project != "":
             self.bd_project = args.project
+        if args.version != "":
             self.bd_version = args.version
-        else:
-            self.logger.error("Black Duck project/version not specified")
+        if not self.use_ui and (not self.bd_project or not self.bd_version):
+            self.logger.error("--project and --version are required when --use_ui is not specified")
             terminate = True
     
         api = os.environ.get('BLACKDUCK_API_TOKEN')

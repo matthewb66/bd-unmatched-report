@@ -6,6 +6,8 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QDialog,
+    QDialogButtonBox,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -22,8 +24,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-_COMPONENT_CT  = 'application/vnd.blackducksoftware.component-detail-4+json'
-_BOM_CT        = 'application/vnd.blackducksoftware.bill-of-materials-6+json'
+from .BDComponentClass import BDComponentManager
+
 _OUTPUT_FIELDS = ['name', 'path', 'size', 'sha1', 'clean_sha1', 'license']
 
 
@@ -44,7 +46,8 @@ class UnmatchedUI:
     ):
         self._rows = [dict(r) for r in output_rows]
         for r in self._rows:
-            r.setdefault('license', '')
+            if not r.get('license'):
+                r['license'] = 'Unknown License'
 
         self._licenses = licenses          # {name: href}
         self._output_file = output_file
@@ -53,13 +56,18 @@ class UnmatchedUI:
 
         # Extract project / version IDs for the BOM endpoint
         m = re.search(r'/projects/([0-9a-f-]{36})/versions/([0-9a-f-]{36})', projver_href)
-        self._proj_id = m.group(1) if m else ''
-        self._ver_id  = m.group(2) if m else ''
+        proj_id = m.group(1) if m else ''
+        ver_id  = m.group(2) if m else ''
+
+        self._manager = BDComponentManager(bd, proj_id, ver_id, licenses)
+        existing = self._manager.fetch_existing_custom_components()
+        self._existing_names: set[str] = set(existing.keys())
+        self.export_messages: list[str] = []
 
         self._app = QApplication.instance() or QApplication(sys.argv)
         self._window = QMainWindow()
         self._window.setWindowTitle("Black Duck – Unmatched Files")
-        self._window.resize(1300, 750)
+        self._window.resize(1400, 750)
 
         self._build_ui()
 
@@ -89,8 +97,8 @@ class UnmatchedUI:
 
     def _build_table(self, parent):
         self._table = QTableWidget()
-        self._table.setColumnCount(4)
-        self._table.setHorizontalHeaderLabels(['Name', 'Size', 'Path', 'License'])
+        self._table.setColumnCount(5)
+        self._table.setHorizontalHeaderLabels(['File Name', 'Size', 'Path', 'License', 'CustomComp Exists'])
         self._table.setRowCount(len(self._rows))
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -103,14 +111,18 @@ class UnmatchedUI:
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
 
         for i, row in enumerate(self._rows):
-            name_item = QTableWidgetItem(row.get('name', ''))
+            name = row.get('name', '')
+            name_item = QTableWidgetItem(name)
             name_item.setData(Qt.ItemDataRole.UserRole, i)
             self._table.setItem(i, 0, name_item)
             self._table.setItem(i, 1, QTableWidgetItem(str(row.get('size', ''))))
             self._table.setItem(i, 2, QTableWidgetItem(row.get('path', '')))
             self._table.setItem(i, 3, QTableWidgetItem(row.get('license', '')))
+            exists_text = 'Yes' if name in self._existing_names else 'No'
+            self._table.setItem(i, 4, QTableWidgetItem(exists_text))
 
         self._table.selectionModel().selectionChanged.connect(self._on_selection_changed)
         parent.addWidget(self._table)
@@ -192,17 +204,30 @@ class UnmatchedUI:
             QMessageBox.information(self._window, "No License Selected", "Choose a license from the list.")
             return
         license_name = lic_item.text()
-        for orig_idx in indices:
+
+        updatable = {i for i in indices if self._rows[i].get('name', '') not in self._existing_names}
+        if not updatable:
+            QMessageBox.information(
+                self._window, "Cannot Modify License",
+                "All selected components already exist in Black Duck.\n"
+                "Update their licenses directly in the Black Duck UI."
+            )
+            return
+
+        for orig_idx in updatable:
             self._rows[orig_idx]['license'] = license_name
         for visual_idx in self._table.selectionModel().selectedRows():
             orig = self._table.item(visual_idx.row(), 0).data(Qt.ItemDataRole.UserRole)
-            self._table.item(visual_idx.row(), 3).setText(self._rows[orig]['license'])
+            if orig in updatable:
+                self._table.item(visual_idx.row(), 3).setText(license_name)
 
     def _clear_license(self):
         for visual_idx in self._table.selectionModel().selectedRows():
             orig = self._table.item(visual_idx.row(), 0).data(Qt.ItemDataRole.UserRole)
-            self._rows[orig]['license'] = ''
-            self._table.item(visual_idx.row(), 3).setText('')
+            if self._rows[orig].get('name', '') in self._existing_names:
+                continue
+            self._rows[orig]['license'] = 'Unknown License'
+            self._table.item(visual_idx.row(), 3).setText('Unknown License')
 
     def _export(self):
         indices = self._selected_row_indices()
@@ -215,7 +240,7 @@ class UnmatchedUI:
         # 1. Write CSV
         rows_to_write = [
             {
-                k: (r.get(k, '') or 'Unknown') if k == 'license' else r.get(k, '')
+                k: (r.get(k, '') or 'Unknown License') if k == 'license' else r.get(k, '')
                 for k in _OUTPUT_FIELDS
             }
             for r in selected_rows
@@ -230,98 +255,13 @@ class UnmatchedUI:
             return
 
         # 2. Create custom components and add to BOM
-        messages = self._create_and_add_components(selected_rows)
+        messages = self._manager.create_and_add_components(selected_rows)
+        self.export_messages = messages
 
         summary = f"Exported {len(rows_to_write)} row(s) to '{self._output_file}'.\n\n"
         summary += "\n".join(messages)
         QMessageBox.information(self._window, "Export Complete", summary)
         self._window.close()
-
-    # ------------------------------------------------------------------
-    # Black Duck API: component creation + BOM addition
-    # ------------------------------------------------------------------
-
-    def _abs_url(self, url: str) -> str:
-        """Ensure url is absolute, prepending bd.base_url if relative."""
-        if url.startswith('/'):
-            return f"{self._bd.base_url.rstrip('/')}{url}"
-        return url
-
-    def _create_and_add_components(self, rows: list[dict]) -> list[str]:
-        messages = []
-
-        if not self._proj_id or not self._ver_id:
-            messages.append("ERROR: Could not determine project/version IDs — skipping BOM addition.")
-            return messages
-
-        bom_url = (
-            f"{self._bd.base_url.rstrip('/')}/api/projects"
-            f"/{self._proj_id}/versions/{self._ver_id}/components"
-        )
-
-        for row in rows:
-            name = row.get('name', 'Unknown')
-            license_name = row.get('license', '')
-            license_url = self._licenses.get(license_name, '')
-
-            # --- Step 1: create custom component ---
-            payload: dict = {
-                "name": name,
-                "approvalStatus": "UNREVIEWED",
-                "version": {"versionName": "1.0"},
-            }
-            if license_url:
-                payload["version"]["license"] = {"license": license_url}
-
-            try:
-                resp = self._bd.session.post(
-                    f"{self._bd.base_url.rstrip('/')}/api/components",
-                    json=payload,
-                    headers={'Content-Type': _COMPONENT_CT},
-                )
-                resp.raise_for_status()
-            except Exception as e:
-                messages.append(f"FAILED to create component '{name}': {e}")
-                continue
-
-            location = resp.headers.get('Location', '')
-            if not location:
-                messages.append(f"FAILED: no Location header returned for '{name}'")
-                continue
-
-            comp_url = self._abs_url(location)
-
-            # --- Step 2: resolve component version URL ---
-            version_url = self._get_version_url(comp_url, '1.0')
-            if not version_url:
-                messages.append(f"FAILED: could not resolve version URL for component '{name}' ({comp_url})")
-                continue
-
-            # --- Step 3: add to BOM ---
-            try:
-                resp = self._bd.session.post(
-                    bom_url,
-                    json={"component": version_url},
-                    headers={'Content-Type': _BOM_CT},
-                )
-                resp.raise_for_status()
-                messages.append(f"OK: '{name}' added to BOM")
-            except Exception as e:
-                messages.append(f"FAILED to add '{name}' to BOM: {e}")
-
-        return messages
-
-    def _get_version_url(self, comp_url: str, version_name: str) -> str:
-        """GET {comp_url}/versions and return the href matching version_name."""
-        try:
-            resp = self._bd.session.get(f"{comp_url}/versions")
-            resp.raise_for_status()
-            for ver in resp.json().get('items', []):
-                if ver.get('versionName') == version_name:
-                    return ver.get('_meta', {}).get('href', '')
-        except Exception:
-            pass
-        return ''
 
     # ------------------------------------------------------------------
     # Entry point
@@ -330,3 +270,162 @@ class UnmatchedUI:
     def run(self):
         self._window.show()
         self._app.exec()
+
+
+class ProjectVersionDialog(QDialog):
+    """
+    Dialog for selecting a Black Duck project and version.
+
+    If project_name is empty, shows both a project list and a version list.
+    If project_name is provided, skips the project list and loads versions directly.
+
+    Public attributes after accept():
+      selected_project  str – project name  (empty if project_name was pre-supplied)
+      selected_version  str – version name
+    """
+
+    def __init__(self, bd, project_name: str = ''):
+        app = QApplication.instance() or QApplication(sys.argv)  # noqa: F841
+        super().__init__()
+        self._bd = bd
+        self._project_name = project_name
+        self._projects: list[dict] = []   # [{name, href}]
+        self._versions: list[dict] = []   # [{name, href}]
+
+        self.selected_project: str = project_name
+        self.selected_version: str = ''
+
+        self.setWindowTitle('Black Duck – Select Project / Version')
+        self.resize(600, 450)
+        self._build_ui()
+
+        if project_name:
+            self._load_versions_for_project_name(project_name)
+        else:
+            self._load_projects()
+
+    # ------------------------------------------------------------------
+    # UI construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+
+        if not self._project_name:
+            proj_group = QGroupBox('Project')
+            proj_layout = QVBoxLayout(proj_group)
+            self._proj_filter = QLineEdit()
+            self._proj_filter.setPlaceholderText('Filter projects …')
+            self._proj_filter.textChanged.connect(self._filter_projects)
+            proj_layout.addWidget(self._proj_filter)
+            self._proj_list = QListWidget()
+            self._proj_list.currentItemChanged.connect(self._on_project_selected)
+            proj_layout.addWidget(self._proj_list, stretch=1)
+            layout.addWidget(proj_group, stretch=1)
+
+        ver_group = QGroupBox('Version')
+        ver_layout = QVBoxLayout(ver_group)
+        self._ver_filter = QLineEdit()
+        self._ver_filter.setPlaceholderText('Filter versions …')
+        self._ver_filter.textChanged.connect(self._filter_versions)
+        ver_layout.addWidget(self._ver_filter)
+        self._ver_list = QListWidget()
+        self._ver_list.currentItemChanged.connect(self._on_version_selected)
+        ver_layout.addWidget(self._ver_list, stretch=1)
+        layout.addWidget(ver_group, stretch=1)
+
+        self._buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        layout.addWidget(self._buttons)
+
+    # ------------------------------------------------------------------
+    # Data loading
+    # ------------------------------------------------------------------
+
+    def _load_projects(self):
+        try:
+            url = f"{self._bd.base_url.rstrip('/')}/api/projects?limit=500&sort=name"
+            data = self._bd.get_json(url)
+            self._projects = [
+                {'name': item['name'], 'href': item['_meta']['href']}
+                for item in data.get('items', [])
+                if item.get('name') and item.get('_meta', {}).get('href')
+            ]
+        except Exception as e:
+            print(f"WARNING: error fetching projects: {e}", file=sys.stderr)
+
+        self._proj_list.clear()
+        for p in self._projects:
+            self._proj_list.addItem(p['name'])
+
+    def _load_versions(self, project_href: str):
+        self._versions = []
+        self._ver_list.clear()
+        try:
+            url = f"{project_href.rstrip('/')}/versions?limit=500&sort=versionName"
+            data = self._bd.get_json(url)
+            self._versions = [
+                {'name': item['versionName'], 'href': item['_meta']['href']}
+                for item in data.get('items', [])
+                if item.get('versionName') and item.get('_meta', {}).get('href')
+            ]
+        except Exception as e:
+            print(f"WARNING: error fetching versions: {e}", file=sys.stderr)
+
+        for v in self._versions:
+            self._ver_list.addItem(v['name'])
+
+    def _load_versions_for_project_name(self, project_name: str):
+        try:
+            import urllib.parse
+            url = (
+                f"{self._bd.base_url.rstrip('/')}/api/projects"
+                f"?q=name:{urllib.parse.quote(project_name)}&limit=10"
+            )
+            data = self._bd.get_json(url)
+            for item in data.get('items', []):
+                if item.get('name') == project_name:
+                    self._load_versions(item['_meta']['href'])
+                    break
+        except Exception as e:
+            print(f"WARNING: error fetching project '{project_name}': {e}", file=sys.stderr)
+
+    # ------------------------------------------------------------------
+    # Event handlers
+    # ------------------------------------------------------------------
+
+    def _filter_projects(self, text: str):
+        query = text.lower()
+        for i in range(self._proj_list.count()):
+            item = self._proj_list.item(i)
+            item.setHidden(query not in item.text().lower())
+
+    def _filter_versions(self, text: str):
+        query = text.lower()
+        for i in range(self._ver_list.count()):
+            item = self._ver_list.item(i)
+            item.setHidden(query not in item.text().lower())
+
+    def _on_project_selected(self, current, _previous):
+        if not current:
+            return
+        self.selected_project = current.text()
+        href = next((p['href'] for p in self._projects if p['name'] == self.selected_project), '')
+        if href:
+            self._load_versions(href)
+        self.selected_version = ''
+        self._update_ok()
+
+    def _on_version_selected(self, current, _previous):
+        self.selected_version = current.text() if current else ''
+        self._update_ok()
+
+    def _update_ok(self):
+        ok = bool(self.selected_version)
+        if not self._project_name:
+            ok = ok and bool(self.selected_project)
+        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(ok)
