@@ -3,7 +3,48 @@ import csv
 from .BOMClass import BOM
 from .ScanDataClass import ScanData
 from .ConfigClass import Config
+from .UIClass import UnmatchedUI
 import sys
+
+LICENSES_ACCEPT = 'application/vnd.blackducksoftware.component-detail-5+json'
+
+
+def _fetch_licenses(bd, conf) -> dict[str, str]:
+    """Return an ordered dict of {license_name: license_href} from Black Duck."""
+    base_url = f"{bd.base_url.rstrip('/')}/api/licenses"
+    headers = {'Accept': LICENSES_ACCEPT}
+    limit = 1000
+    offset = 0
+    licenses: dict[str, str] = {}
+    total = None
+
+    while True:
+        url = f"{base_url}?limit={limit}&offset={offset}"
+        try:
+            res = bd.get_json(url, headers=headers)
+        except Exception as e:
+            conf.logger.error(f"Error fetching licenses at offset {offset}: {e}")
+            break
+
+        if total is None:
+            total = res.get('totalCount', 0)
+            conf.logger.info(f"  {total} license(s) available")
+
+        items = res.get('items', [])
+        if not items:
+            break
+
+        for item in items:
+            name = item.get('name', '')
+            href = item.get('_meta', {}).get('href', '')
+            if name and href:
+                licenses[name] = href
+
+        offset += len(items)
+        if offset >= total:
+            break
+
+    return dict(sorted(licenses.items()))
 
 DIRECT_FILE_EXTS = {'dll', 'exe'}
 
@@ -101,29 +142,38 @@ def process(conf):
             result['size'] = ''
         return result
 
-    if direct_of_interest + archives_raw:
-        output_rows = []
-        # Direct files — look up row by URI as-is
-        for uri in direct_of_interest:
-            if uri in scan_data.scan_rows:
-                output_rows.append(_filter_row(scan_data.scan_rows[uri], 'FILE'))
-        # Jar-in-zip — look up the jar entry row directly
-        for uri in archives_raw:
-            if uri in scan_data.scan_rows:
-                output_rows.append(_filter_row(scan_data.scan_rows[uri], 'ARCHIVE'))
-        if output_rows:
-            fieldnames = _OUTPUT_FIELDS
-            try:
-                with open(conf.output_file, 'w', newline='', encoding='utf-8') as f:
-                    writer = csv.DictWriter(f, fieldnames=fieldnames)
-                    writer.writeheader()
-                    writer.writerows(output_rows)
-                conf.logger.info("")
-                conf.logger.info(
-                    f"Output written to '{conf.output_file}' ({len(output_rows)} row(s))"
-                )
-            except Exception as e:
-                conf.logger.error(f"Failed to write output file '{conf.output_file}': {e}")
+    output_rows = []
+    for uri in direct_of_interest:
+        if uri in scan_data.scan_rows:
+            output_rows.append(_filter_row(scan_data.scan_rows[uri], 'FILE'))
+    for uri in archives_raw:
+        if uri in scan_data.scan_rows:
+            output_rows.append(_filter_row(scan_data.scan_rows[uri], 'ARCHIVE'))
+
+    if not output_rows:
+        conf.logger.info("")
+        conf.logger.info("No reportable unmatched items found.")
+        conf.logger.info("Done")
+        return
+
+    if conf.use_ui:
+        conf.logger.info("")
+        conf.logger.info("Fetching license list from Black Duck ...")
+        licenses = _fetch_licenses(bom.bd, conf)
+        conf.logger.info("Launching UI ...")
+        UnmatchedUI(output_rows, licenses, conf.output_file, bom.bd, bom.projver).run()
+    else:
+        try:
+            with open(conf.output_file, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=_OUTPUT_FIELDS)
+                writer.writeheader()
+                writer.writerows(output_rows)
+            conf.logger.info("")
+            conf.logger.info(
+                f"Output written to '{conf.output_file}' ({len(output_rows)} row(s))"
+            )
+        except Exception as e:
+            conf.logger.error(f"Failed to write output file '{conf.output_file}': {e}")
 
     conf.logger.info("")
     conf.logger.info("Done")
