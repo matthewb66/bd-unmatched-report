@@ -1,9 +1,11 @@
+import csv
+
 from .BOMClass import BOM
 from .ScanDataClass import ScanData
 from .ConfigClass import Config
 import sys
 
-DIRECT_FILE_EXTS = {'dll', 'zip', 'exe'}
+DIRECT_FILE_EXTS = {'dll', 'exe'}
 
 
 def _uri_last_component(uri: str) -> str:
@@ -58,31 +60,80 @@ def process(conf):
     if direct_of_interest:
         conf.logger.info("")
         conf.logger.info(
-            f"UNMATCHED FILES (dll/zip/exe, not in archive) ({len(direct_of_interest)}):"
+            f"UNMATCHED FILES (dll/exe, not in archive) ({len(direct_of_interest)}):"
         )
         for uri in direct_of_interest:
             conf.logger.info(f"  {uri.replace('%2F','').replace('file://','')}")
 
     # --- Report 2: unmatched jar files inside (non-nested) zips ---------------
-    def output_uri(uri: str) -> str:
-        val = uri.split('#')[0]
-        val = val.replace('%2F', '/').replace('zip:file://','')
-        return val
+    # Deduplicate by archive filename — keep first raw URI seen for each unique name
+    _seen_archives: dict[str, str] = {}
+    for uri in scan_data.unmatched_uris:
+        if _is_single_zip(uri) and (_ext(_uri_last_component(uri)) == 'jar' or _ext(_uri_last_component(uri)) == 'zip'):
+            archive_name = _uri_last_component(uri)
+            if archive_name not in _seen_archives:
+                _seen_archives[archive_name] = uri
 
-    jar_in_zip = {
-        output_uri(uri) for uri in scan_data.unmatched_uris
-        if _is_single_zip(uri) and _ext(_uri_last_component(uri)) == 'jar'
-    }
-    if jar_in_zip:
+    archives_raw = list(_seen_archives.values())   # one URI per unique jar name
+    archives_list = [_output_uri(uri) for uri in archives_raw]
+    if archives_list:
         conf.logger.info("")
         conf.logger.info(
-            f"UNMATCHED JAR FILES IN ZIP ARCHIVES ({len(jar_in_zip)}):"
+            f"UNMATCHED ARCHIVES (zip/jar) ({len(archives_list)}):"
         )
-        for uri in jar_in_zip:
+        for uri in archives_list:
             conf.logger.info(f"  {uri}")
+
+    # --- Write output CSV with full rows for reported entries -----------------
+    _OUTPUT_FIELDS = ['name', 'path', 'size', 'sha1', 'clean_sha1', 'license']
+
+    def _filter_row(row: dict, etype: str) -> dict:
+        archive_context = row.get('archive_context', '')
+        filename = archive_context.replace('!/', '/').rstrip('/').split('/')[-1] if archive_context else row.get('name', '')
+        result = {k: row.get(k, '') for k in _OUTPUT_FIELDS}
+        result['name'] = filename
+        if etype == 'FILE':
+            result['path'] = _output_uri(row.get('uri', ''))
+        elif etype == 'ARCHIVE':
+            result['path'] = _output_uri(archive_context)
+            result['sha1'] = ''
+            result['clean_sha1'] = ''
+            result['size'] = ''
+        return result
+
+    if direct_of_interest + archives_raw:
+        output_rows = []
+        # Direct files — look up row by URI as-is
+        for uri in direct_of_interest:
+            if uri in scan_data.scan_rows:
+                output_rows.append(_filter_row(scan_data.scan_rows[uri], 'FILE'))
+        # Jar-in-zip — look up the jar entry row directly
+        for uri in archives_raw:
+            if uri in scan_data.scan_rows:
+                output_rows.append(_filter_row(scan_data.scan_rows[uri], 'ARCHIVE'))
+        if output_rows:
+            fieldnames = _OUTPUT_FIELDS
+            try:
+                with open(conf.output_file, 'w', newline='', encoding='utf-8') as f:
+                    writer = csv.DictWriter(f, fieldnames=fieldnames)
+                    writer.writeheader()
+                    writer.writerows(output_rows)
+                conf.logger.info("")
+                conf.logger.info(
+                    f"Output written to '{conf.output_file}' ({len(output_rows)} row(s))"
+                )
+            except Exception as e:
+                conf.logger.error(f"Failed to write output file '{conf.output_file}': {e}")
 
     conf.logger.info("")
     conf.logger.info("Done")
+
+def _output_uri(uri: str) -> str:
+    val = uri.split('#')[0]
+    val = (val.replace('%2F', '/').replace('zip:','').
+        replace('file://', '').replace('!/', ''))
+    return val
+
 
 
 if __name__ == '__main__':

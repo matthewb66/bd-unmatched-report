@@ -20,22 +20,25 @@ class ScanData:
       6. unmatched = scan_csv_uris - matched_uris.
 
     Public attributes after __init__:
-      scan_uris       set[str]   – all URIs from the scan CSV zip(s)
-      matched_uris    set[str]   – all URIs from the matched-files API
-      unmatched_uris  list[str]  – sorted URIs present in scan but not matched
+      scan_rows       dict[str,dict] – URI → full CSV row for every scanned file
+      scan_uris       set[str]       – all URIs from the scan CSV zip(s)
+      matched_uris    set[str]       – all URIs from the matched-files API
+      unmatched_uris  list[str]      – sorted URIs present in scan but not matched
     """
 
     def __init__(self, conf: Config, bd, projver_href: str):
         self.conf = conf
         self.bd = bd
+        self.scan_rows: dict[str, dict] = {}
         self.scan_uris: set[str] = set()
         self.matched_uris: set[str] = set()
         self.unmatched_uris: list[str] = []
 
         # Step 1-4: collect URIs from scan CSV data
         conf.logger.info("Fetching scan CSV data from codelocations ...")
-        self.scan_uris = self._get_scan_csv_uris(projver_href)
-        conf.logger.info(f"  {len(self.scan_uris)} URI(s) in scan CSV")
+        self.scan_rows = self._get_scan_csv_rows(projver_href)
+        self.scan_uris = set(self.scan_rows.keys())
+        # conf.logger.info(f"  {len(self.scan_uris)} URI(s) in scan CSV")
 
         if not self.scan_uris:
             conf.logger.warning("No scan CSV URIs found; cannot compute unmatched files")
@@ -60,7 +63,7 @@ class ScanData:
                 return link.get('href')
         return None
 
-    def _get_scan_csv_uris(self, projver_href: str) -> set:
+    def _get_scan_csv_rows(self, projver_href: str) -> dict:
         url = f"{projver_href.rstrip('/')}/codelocations?limit=200"
         try:
             headers = {
@@ -69,12 +72,12 @@ class ScanData:
             res = self.bd.get_json(url, headers=headers)
         except Exception as e:
             self.conf.logger.error(f"Error fetching codelocations: {e}")
-            return set()
+            return {}
 
         items = res.get('items', [])
         self.conf.logger.info(f"  Found {len(items)} codelocation(s)")
 
-        all_uris: set[str] = set()
+        all_rows: dict[str, dict] = {}
         for item in items:
             name = item.get('name', '')
             if not name.lower().endswith(' signature'):
@@ -86,21 +89,21 @@ class ScanData:
                 self.conf.logger.warning(f"    No 'scan-csv-data' link found for '{name}'")
                 continue
 
-            uris = self._download_and_parse_zip(csv_href)
-            self.conf.logger.info(f"    {len(uris)} URI(s) extracted from zip")
-            all_uris.update(uris)
+            rows = self._download_and_parse_zip(csv_href)
+            self.conf.logger.info(f"    {len(rows)} URI(s) extracted from zip")
+            all_rows.update(rows)
 
-        return all_uris
+        return all_rows
 
-    def _download_and_parse_zip(self, url: str) -> set:
+    def _download_and_parse_zip(self, url: str) -> dict:
         try:
             resp = self.bd.session.get(url)
             resp.raise_for_status()
         except Exception as e:
             self.conf.logger.error(f"Error downloading scan CSV zip from {url}: {e}")
-            return set()
+            return {}
 
-        uris: set[str] = set()
+        rows: dict[str, dict] = {}
         try:
             with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
                 for filename in zf.namelist():
@@ -113,7 +116,7 @@ class ScanData:
                             for row in reader:
                                 uri = row.get('uri', '').strip()
                                 if uri:
-                                    uris.add(uri)
+                                    rows[uri] = dict(row)
                         except Exception as e:
                             self.conf.logger.warning(
                                 f"    Could not parse '{filename}' as CSV: {e}"
@@ -121,7 +124,7 @@ class ScanData:
         except Exception as e:
             self.conf.logger.error(f"Error reading zip file: {e}")
 
-        return uris
+        return rows
 
     def _get_matched_uris(self, projver_href: str) -> set:
         base_url = f"{projver_href.rstrip('/')}/matched-files"

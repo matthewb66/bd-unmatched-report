@@ -13,6 +13,7 @@ class Config:
         self.bd_version = ''
         self.logger = None
         self.logfile = ''
+        self.output_file = 'unmatched.csv'
         self.folders = False
         self.debug = False
         self.unmatched_files = []  # paths in scan not found in matched-files API
@@ -29,6 +30,7 @@ class Config:
         parser.add_argument("-v", "--version", help="Black Duck project version to process (REQUIRED)", default="")
         parser.add_argument("--debug", help="Debug logging mode", action='store_true')
         parser.add_argument("--logfile", help="Logging output file", default="")
+        parser.add_argument("--output", help="Output CSV file for unmatched entries", default="unmatched.csv")
 
         args = parser.parse_args()
 
@@ -39,7 +41,8 @@ class Config:
             loglevel = logging.INFO
         # global_values.logging_level = loglevel
         self.logfile = args.logfile
-    
+        self.output_file = args.output
+
         self.logger = self.setup_logger('bd-unmatched-report', loglevel)
     
         self.logger.debug("ARGUMENTS:")
