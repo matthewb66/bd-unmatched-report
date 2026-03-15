@@ -1,9 +1,55 @@
 import csv
+import re
+import sys
 
+from blackduck import Client
+from PyQt6.QtWidgets import QApplication, QDialog
+
+from .BDComponentClass import BDComponentManager
 from .BOMClass import BOM
 from .ScanDataClass import ScanData
 from .ConfigClass import Config
-import sys
+from .UIClass import ProjectVersionDialog, UnmatchedUI
+
+LICENSES_ACCEPT = 'application/vnd.blackducksoftware.component-detail-5+json'
+
+
+def _fetch_licenses(bd, conf) -> dict[str, str]:
+    """Return an ordered dict of {license_name: license_href} from Black Duck."""
+    base_url = f"{bd.base_url.rstrip('/')}/api/licenses"
+    headers = {'Accept': LICENSES_ACCEPT}
+    limit = 1000
+    offset = 0
+    licenses: dict[str, str] = {}
+    total = None
+
+    while True:
+        url = f"{base_url}?limit={limit}&offset={offset}"
+        try:
+            res = bd.get_json(url, headers=headers)
+        except Exception as e:
+            conf.logger.error(f"Error fetching licenses at offset {offset}: {e}")
+            break
+
+        if total is None:
+            total = res.get('totalCount', 0)
+            conf.logger.info(f"  {total} license(s) available")
+
+        items = res.get('items', [])
+        if not items:
+            break
+
+        for item in items:
+            name = item.get('name', '')
+            href = item.get('_meta', {}).get('href', '')
+            if name and href:
+                licenses[name] = href
+
+        offset += len(items)
+        if offset >= total:
+            break
+
+    return dict(sorted(licenses.items()))
 
 DIRECT_FILE_EXTS = {'dll', 'exe'}
 
@@ -31,12 +77,94 @@ def _is_single_zip(uri: str) -> bool:
     return uri.startswith('zip:file:')
 
 
+def process_batch_csv(conf):
+    """Read --unmatched_csv and create/add custom components to the BOM."""
+    try:
+        with open(conf.unmatched_csv, newline='', encoding='utf-8') as f:
+            rows = list(csv.DictReader(f))
+    except Exception as e:
+        conf.logger.error(f"Failed to read '{conf.unmatched_csv}': {e}")
+        return
+
+    if not rows:
+        conf.logger.info("No rows found in CSV file.")
+        conf.logger.info("Done")
+        return
+
+    conf.logger.info(f"Read {len(rows)} row(s) from '{conf.unmatched_csv}'")
+
+    bom = BOM(conf)
+    conf.logger.info(f"Working on project '{conf.bd_project}' version '{conf.bd_version}'")
+    conf.logger.info(f"  {bom.complist.count() - bom.complist.count_ignored()} active components")
+    conf.logger.info("")
+
+    # Filter rows already present in the BOM as custom components
+    bom_custom_names = {
+        comp.name for comp in bom.complist.components
+        if comp.data.get('componentType') == 'CUSTOM_COMPONENT'
+    }
+    if bom_custom_names:
+        before = len(rows)
+        rows = [r for r in rows if r.get('name') not in bom_custom_names]
+        removed = before - len(rows)
+        if removed:
+            conf.logger.info(
+                f"  Filtered {removed} row(s) already present as custom components in BOM"
+            )
+
+    if not rows:
+        conf.logger.info("No items to process after filtering existing BOM components.")
+        conf.logger.info("Done")
+        return
+
+    conf.logger.info("Fetching license list from Black Duck ...")
+    licenses = _fetch_licenses(bom.bd, conf)
+
+    m = re.search(r'/projects/([0-9a-f-]{36})/versions/([0-9a-f-]{36})', bom.projver)
+    if not m:
+        conf.logger.error("Could not determine project/version IDs from BOM href.")
+        return
+    proj_id, ver_id = m.group(1), m.group(2)
+
+    conf.logger.info(f"Processing {len(rows)} component(s) ...")
+    manager = BDComponentManager(bom.bd, proj_id, ver_id, licenses)
+    messages = manager.create_and_add_components(rows)
+
+    conf.logger.info("")
+    conf.logger.info("COMPONENT ACTIONS SUMMARY:")
+    for msg in messages:
+        conf.logger.info(f"  {msg}")
+    conf.logger.info("")
+    conf.logger.info("Done")
+
+
 def main():
     conf = Config()
     conf.get_cli_args()
 
     conf.logger.info("BLACK DUCK UNMATCHED FILES REPORT - v1.0")
     conf.logger.info("")
+
+    if conf.unmatched_csv:
+        process_batch_csv(conf)
+        sys.exit(0)
+
+    if conf.use_ui and (not conf.bd_project or not conf.bd_version):
+        bd = Client(
+            token=conf.bd_api,
+            base_url=conf.bd_url,
+            verify=(not conf.bd_trustcert),
+            timeout=60,
+        )
+        _app = QApplication.instance() or QApplication(sys.argv)
+        dlg = ProjectVersionDialog(bd, conf.bd_project)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            conf.logger.info("No project/version selected. Exiting.")
+            sys.exit(0)
+        conf.bd_project = dlg.selected_project
+        conf.bd_version = dlg.selected_version
+        conf.logger.info(f"Selected project '{conf.bd_project}' version '{conf.bd_version}'")
+        conf.logger.info("")
 
     process(conf)
 
@@ -50,8 +178,6 @@ def process(conf):
     conf.logger.info("")
 
     scan_data = ScanData(conf, bom.bd, bom.projver)
-    conf.unmatched_files = scan_data.unmatched_uris
-
     # --- Report 1: unmatched direct files with dll/zip/exe extension ----------
     direct_of_interest = [
         uri for uri in scan_data.unmatched_uris
@@ -101,29 +227,64 @@ def process(conf):
             result['size'] = ''
         return result
 
-    if direct_of_interest + archives_raw:
-        output_rows = []
-        # Direct files — look up row by URI as-is
-        for uri in direct_of_interest:
-            if uri in scan_data.scan_rows:
-                output_rows.append(_filter_row(scan_data.scan_rows[uri], 'FILE'))
-        # Jar-in-zip — look up the jar entry row directly
-        for uri in archives_raw:
-            if uri in scan_data.scan_rows:
-                output_rows.append(_filter_row(scan_data.scan_rows[uri], 'ARCHIVE'))
-        if output_rows:
-            fieldnames = _OUTPUT_FIELDS
-            try:
-                with open(conf.output_file, 'w', newline='', encoding='utf-8') as f:
-                    writer = csv.DictWriter(f, fieldnames=fieldnames)
-                    writer.writeheader()
-                    writer.writerows(output_rows)
-                conf.logger.info("")
-                conf.logger.info(
-                    f"Output written to '{conf.output_file}' ({len(output_rows)} row(s))"
-                )
-            except Exception as e:
-                conf.logger.error(f"Failed to write output file '{conf.output_file}': {e}")
+    output_rows = []
+    for uri in direct_of_interest:
+        if uri in scan_data.scan_rows:
+            output_rows.append(_filter_row(scan_data.scan_rows[uri], 'FILE'))
+    for uri in archives_raw:
+        if uri in scan_data.scan_rows:
+            output_rows.append(_filter_row(scan_data.scan_rows[uri], 'ARCHIVE'))
+
+    if not output_rows:
+        conf.logger.info("")
+        conf.logger.info("No unmatched elements to process.")
+        conf.logger.info("Done")
+        return
+
+    # Filter out items already present in the BOM as custom components
+    bom_custom_names = {
+        comp.name for comp in bom.complist.components
+        if comp.data.get('componentType') == 'CUSTOM_COMPONENT'
+    }
+    if bom_custom_names:
+        before = len(output_rows)
+        output_rows = [r for r in output_rows if r.get('name') not in bom_custom_names]
+        removed = before - len(output_rows)
+        if removed:
+            conf.logger.info(
+                f"  Filtered {removed} item(s) already present as custom components in BOM"
+            )
+
+    if not output_rows:
+        conf.logger.info("")
+        conf.logger.info("No unmatched elements to process after filtering existing custom components.")
+        conf.logger.info("Done")
+        return
+
+    if conf.use_ui:
+        conf.logger.info("")
+        conf.logger.info("Fetching license list from Black Duck ...")
+        licenses = _fetch_licenses(bom.bd, conf)
+        conf.logger.info("Launching UI ...")
+        ui = UnmatchedUI(output_rows, licenses, conf.output_file, bom.bd, bom.projver)
+        ui.run()
+        if ui.export_messages:
+            conf.logger.info("")
+            conf.logger.info("COMPONENT ACTIONS SUMMARY:")
+            for msg in ui.export_messages:
+                conf.logger.info(f"  {msg}")
+    else:
+        try:
+            with open(conf.output_file, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=_OUTPUT_FIELDS)
+                writer.writeheader()
+                writer.writerows(output_rows)
+            conf.logger.info("")
+            conf.logger.info(
+                f"Output written to '{conf.output_file}' ({len(output_rows)} row(s))"
+            )
+        except Exception as e:
+            conf.logger.error(f"Failed to write output file '{conf.output_file}': {e}")
 
     conf.logger.info("")
     conf.logger.info("Done")
