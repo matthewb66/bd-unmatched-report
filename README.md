@@ -12,8 +12,9 @@ output file 'unmatched.csv' created.
 If '--use_ui' is not specified, then unmatched entries will be processed and 'unmatched.csv' output file will be created;
 the script will stop at this point.
 
-The `--unmatched_csv CSV_FILE` option can be used to create custom components (if required) and add to the project version BOM
+The '--unmatched_csv CSV_FILE' option can be used to create custom components (if required) and add to the project version BOM
 from the supplied CSV_FILE.
+
 ---
 
 ## How it works
