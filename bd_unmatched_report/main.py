@@ -51,7 +51,8 @@ def _fetch_licenses(conf) -> dict[str, str]:
 
     return dict(sorted(licenses.items()))
 
-DIRECT_FILE_EXTS = {'dll', 'exe'}
+DIRECT_FILE_EXTS = {'dll', 'exe', 'sys', 'drv', 'msi', 'msp', 'msix', 'appx', 'so', 'a', 'app', 'dylib', 'pkg', 'dmg'}
+ARCHIVE_EXTS = {'jar', 'war', 'ear', 'zip', 'tar', '7z', 'tgz', 'rar', 'deb', 'rpm'}
 
 
 def _uri_last_component(uri: str) -> str:
@@ -103,6 +104,7 @@ def process_batch_csv(conf):
         comp.name for comp in bom.complist.components
         if comp.data.get('componentType') == 'CUSTOM_COMPONENT'
     }
+    rows = []
     if bom_custom_names:
         before = len(rows)
         rows = [r for r in rows if r.get('name') not in bom_custom_names]
@@ -140,11 +142,11 @@ def process_batch_csv(conf):
 
 def main():
     conf = Config()
+    conf.get_cli_args()
 
     conf.logger.info("BLACK DUCK UNMATCHED FILES REPORT - v1.0")
     conf.logger.info("")
 
-    conf.get_cli_args()
     conf.connect()
 
     if conf.unmatched_csv:
@@ -182,26 +184,26 @@ def process(conf):
     if direct_of_interest:
         conf.logger.info("")
         conf.logger.info(
-            f"UNMATCHED FILES (dll/exe, not in archive) ({len(direct_of_interest)}):"
+            f"UNMATCHED FILES (dll/exe/msi/msp/so etc., not in archive) ({len(direct_of_interest)}):"
         )
         for uri in direct_of_interest:
             conf.logger.info(f"  {uri.replace('%2F','').replace('file://','')}")
 
-    # --- Report 2: unmatched jar files inside (non-nested) zips ---------------
+    # --- Report 2: unmatched archive files inside (non-nested) zips ---------------
     # Deduplicate by archive filename — keep first raw URI seen for each unique name
     _seen_archives: dict[str, str] = {}
     for uri in scan_data.unmatched_uris:
-        if _is_single_zip(uri) and (_ext(_uri_last_component(uri)) == 'jar' or _ext(_uri_last_component(uri)) == 'zip'):
+        if _is_single_zip(uri) and (_ext(_uri_last_component(uri)) in ARCHIVE_EXTS):
             archive_name = _uri_last_component(uri)
             if archive_name not in _seen_archives:
                 _seen_archives[archive_name] = uri
 
-    archives_raw = list(_seen_archives.values())   # one URI per unique jar name
+    archives_raw = list(_seen_archives.values())   # one URI per unique archive name
     archives_list = [_output_uri(uri) for uri in archives_raw]
     if archives_list:
         conf.logger.info("")
         conf.logger.info(
-            f"UNMATCHED ARCHIVES (zip/jar) ({len(archives_list)}):"
+            f"UNMATCHED ARCHIVES (zip/jar/war/ear/tar etc.) ({len(archives_list)}):"
         )
         for uri in archives_list:
             conf.logger.info(f"  {uri}")
