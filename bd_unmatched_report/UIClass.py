@@ -26,7 +26,7 @@ from PyQt6.QtWidgets import (
 
 from .BDComponentClass import BDComponentManager
 
-_OUTPUT_FIELDS = ['name', 'path', 'size', 'sha1', 'clean_sha1', 'license']
+_OUTPUT_FIELDS = ['name', 'path', 'size', 'sha1', 'clean_sha1', 'license', 'version']
 
 
 class UnmatchedUI:
@@ -62,6 +62,34 @@ class UnmatchedUI:
         self._manager = BDComponentManager(bd, proj_id, ver_id, licenses)
         existing = self._manager.fetch_existing_custom_components()
         self._existing_names: set[str] = set(existing.keys())
+
+        # For rows that already have a custom component, fetch available versions
+        # and pre-populate _version_name, _version_url, _existing_license, and license.
+        row_names_in_existing = {r.get('name', '') for r in self._rows} & self._existing_names
+        self._component_versions: dict[str, list[dict]] = {}
+        if row_names_in_existing:
+            existing_subset = {n: h for n, h in existing.items() if n in row_names_in_existing}
+            self._component_versions = self._manager.fetch_component_versions(existing_subset)
+            for r in self._rows:
+                name = r.get('name', '')
+                versions = self._component_versions.get(name, [])
+                if versions:
+                    last = versions[-1]
+                    r['_version_name'] = last['name']
+                    r['_version_url'] = last['href']
+                    r['_existing_license'] = last.get('license', '')
+                    if last.get('license'):
+                        r['license'] = last['license']
+                else:
+                    r['_version_name'] = '1.0'
+                    r['_version_url'] = ''
+                    r['_existing_license'] = ''
+
+        # Default version for new components
+        for r in self._rows:
+            if r.get('name', '') not in self._existing_names:
+                r.setdefault('_version_name', '1.0')
+
         self.export_messages: list[str] = []
 
         self._app = QApplication.instance() or QApplication(sys.argv)
@@ -90,15 +118,22 @@ class UnmatchedUI:
         layout.addWidget(splitter, stretch=1)
 
         self._build_table(splitter)
-        self._build_license_panel(splitter)
-        splitter.setSizes([950, 350])
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        self._build_license_panel(right_layout)
+        self._build_version_panel(right_layout)
+        splitter.addWidget(right)
+        splitter.setSizes([1000, 380])
 
         layout.addWidget(self._build_button_bar())
 
     def _build_table(self, parent):
         self._table = QTableWidget()
-        self._table.setColumnCount(5)
-        self._table.setHorizontalHeaderLabels(['File Name', 'Size', 'Path', 'License', 'CustomComp Exists'])
+        self._table.setColumnCount(6)
+        self._table.setHorizontalHeaderLabels(
+            ['File Name', 'Component Version', 'Size', 'Path', 'License', 'CustomComp Exists']
+        )
         self._table.setRowCount(len(self._rows))
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -109,25 +144,27 @@ class UnmatchedUI:
         hdr = self._table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
 
         for i, row in enumerate(self._rows):
             name = row.get('name', '')
             name_item = QTableWidgetItem(name)
             name_item.setData(Qt.ItemDataRole.UserRole, i)
             self._table.setItem(i, 0, name_item)
-            self._table.setItem(i, 1, QTableWidgetItem(str(row.get('size', ''))))
-            self._table.setItem(i, 2, QTableWidgetItem(row.get('path', '')))
-            self._table.setItem(i, 3, QTableWidgetItem(row.get('license', '')))
+            self._table.setItem(i, 1, QTableWidgetItem(row.get('_version_name', '1.0')))
+            self._table.setItem(i, 2, QTableWidgetItem(str(row.get('size', ''))))
+            self._table.setItem(i, 3, QTableWidgetItem(row.get('path', '')))
+            self._table.setItem(i, 4, QTableWidgetItem(row.get('license', '')))
             exists_text = 'Yes' if name in self._existing_names else 'No'
-            self._table.setItem(i, 4, QTableWidgetItem(exists_text))
+            self._table.setItem(i, 5, QTableWidgetItem(exists_text))
 
         self._table.selectionModel().selectionChanged.connect(self._on_selection_changed)
         parent.addWidget(self._table)
 
-    def _build_license_panel(self, parent):
+    def _build_license_panel(self, parent_layout):
         group = QGroupBox("License")
         layout = QVBoxLayout(group)
 
@@ -149,7 +186,30 @@ class UnmatchedUI:
         clear_btn.clicked.connect(self._clear_license)
         layout.addWidget(clear_btn)
 
-        parent.addWidget(group)
+        parent_layout.addWidget(group, stretch=2)
+
+    def _build_version_panel(self, parent_layout):
+        group = QGroupBox("Existing Versions:")
+        layout = QVBoxLayout(group)
+
+        self._ver_panel_label = QLabel("Select a row to set its version.")
+        self._ver_panel_label.setWordWrap(True)
+        layout.addWidget(self._ver_panel_label)
+
+        self._version_list = QListWidget()
+        self._version_list.currentItemChanged.connect(self._on_version_list_item_changed)
+        layout.addWidget(self._version_list, stretch=1)
+
+        layout.addWidget(QLabel("Enter New Version:"))
+        self._version_edit = QLineEdit('1.0')
+        self._version_edit.setPlaceholderText('e.g. 1.0')
+        layout.addWidget(self._version_edit)
+
+        set_ver_btn = QPushButton("Set Version for Selected")
+        set_ver_btn.clicked.connect(self._set_version)
+        layout.addWidget(set_ver_btn)
+
+        parent_layout.addWidget(group, stretch=1)
 
     def _build_button_bar(self) -> QWidget:
         bar = QWidget()
@@ -168,7 +228,7 @@ class UnmatchedUI:
         layout.addWidget(self._sel_label)
         layout.addStretch()
 
-        export_btn = QPushButton("Export & Add to BOM →")
+        export_btn = QPushButton("Create/Add Selected Components to BOM")
         export_btn.clicked.connect(self._export)
         layout.addWidget(export_btn)
 
@@ -181,6 +241,45 @@ class UnmatchedUI:
     def _on_selection_changed(self):
         n = len(self._table.selectionModel().selectedRows())
         self._sel_label.setText(f"{n} / {len(self._rows)} selected")
+        self._update_version_panel()
+
+    def _on_version_list_item_changed(self, current, _previous):
+        if current:
+            self._version_edit.setText(current.text())
+
+    def _update_version_panel(self):
+        indices = self._selected_row_indices()
+        if not indices:
+            self._ver_panel_label.setText("Select a row to set its version.")
+            self._version_list.clear()
+            return
+
+        # Pre-fill the text field with the common version of all selected rows
+        versions_set = {self._rows[i].get('_version_name', '1.0') for i in indices}
+        if len(versions_set) == 1:
+            self._version_edit.setText(next(iter(versions_set)))
+
+        # Show existing-component version list only when all selected rows
+        # are the same single existing component
+        existing_indices = [i for i in indices if self._rows[i].get('name', '') in self._existing_names]
+        if existing_indices and len(existing_indices) == len(indices):
+            names = {self._rows[i].get('name', '') for i in existing_indices}
+            if len(names) == 1:
+                comp_name = next(iter(names))
+                comp_versions = self._component_versions.get(comp_name, [])
+                self._ver_panel_label.setText(f"Existing Versions for '{comp_name}':")
+                self._version_list.clear()
+                for v in comp_versions:
+                    self._version_list.addItem(v['name'])
+                current = self._rows[existing_indices[0]].get('_version_name', '')
+                for i in range(self._version_list.count()):
+                    if self._version_list.item(i).text() == current:
+                        self._version_list.setCurrentRow(i)
+                        break
+                return
+
+        self._ver_panel_label.setText("Select a row to set its version.")
+        self._version_list.clear()
 
     def _filter_licenses(self, text: str):
         query = text.lower()
@@ -219,7 +318,7 @@ class UnmatchedUI:
         for visual_idx in self._table.selectionModel().selectedRows():
             orig = self._table.item(visual_idx.row(), 0).data(Qt.ItemDataRole.UserRole)
             if orig in updatable:
-                self._table.item(visual_idx.row(), 3).setText(license_name)
+                self._table.item(visual_idx.row(), 4).setText(license_name)
 
     def _clear_license(self):
         for visual_idx in self._table.selectionModel().selectedRows():
@@ -227,7 +326,21 @@ class UnmatchedUI:
             if self._rows[orig].get('name', '') in self._existing_names:
                 continue
             self._rows[orig]['license'] = 'Unknown License'
-            self._table.item(visual_idx.row(), 3).setText('Unknown License')
+            self._table.item(visual_idx.row(), 4).setText('Unknown License')
+
+    def _set_version(self):
+        indices = self._selected_row_indices()
+        if not indices:
+            QMessageBox.information(self._window, "No Items Selected", "Select one or more rows first.")
+            return
+
+        version_name = self._version_edit.text().strip() or '1.0'
+        for visual_idx in self._table.selectionModel().selectedRows():
+            orig = self._table.item(visual_idx.row(), 0).data(Qt.ItemDataRole.UserRole)
+            self._rows[orig]['_version_name'] = version_name
+            self._rows[orig]['_version_url'] = ''
+            self._rows[orig]['_existing_license'] = ''
+            self._table.item(visual_idx.row(), 1).setText(version_name)
 
     def _export(self):
         indices = self._selected_row_indices()
@@ -238,13 +351,12 @@ class UnmatchedUI:
         selected_rows = [self._rows[i] for i in indices]
 
         # 1. Write CSV
-        rows_to_write = [
-            {
-                k: (r.get(k, '') or 'Unknown License') if k == 'license' else r.get(k, '')
-                for k in _OUTPUT_FIELDS
-            }
-            for r in selected_rows
-        ]
+        rows_to_write = []
+        for r in selected_rows:
+            row_out = {k: r.get(k, '') for k in _OUTPUT_FIELDS}
+            row_out['license'] = r.get('license', '') or 'Unknown License'
+            row_out['version'] = r.get('_version_name', '1.0') or '1.0'
+            rows_to_write.append(row_out)
         try:
             with open(self._output_file, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.DictWriter(f, fieldnames=_OUTPUT_FIELDS)
