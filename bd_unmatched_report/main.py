@@ -104,7 +104,6 @@ def process_batch_csv(conf):
         comp.name for comp in bom.complist.components
         if comp.data.get('componentType') == 'CUSTOM_COMPONENT'
     }
-    rows = []
     if bom_custom_names:
         before = len(rows)
         rows = [r for r in rows if r.get('name') not in bom_custom_names]
@@ -127,6 +126,11 @@ def process_batch_csv(conf):
         conf.logger.error("Could not determine project/version IDs from BOM href.")
         return
     proj_id, ver_id = m.group(1), m.group(2)
+
+    # Map the CSV 'version' column to the internal '_version_name' key used by
+    # BDComponentManager so the correct version is created or resolved.
+    for row in rows:
+        row['_version_name'] = row.get('version', '').strip() or '1.0'
 
     conf.logger.info(f"Processing {len(rows)} component(s) ...")
     manager = BDComponentManager(conf.bd, proj_id, ver_id, licenses)
@@ -209,13 +213,14 @@ def process(conf):
             conf.logger.info(f"  {uri}")
 
     # --- Write output CSV with full rows for reported entries -----------------
-    _OUTPUT_FIELDS = ['name', 'path', 'size', 'sha1', 'clean_sha1', 'license']
+    _OUTPUT_FIELDS = ['name', 'path', 'size', 'sha1', 'clean_sha1', 'license', 'version']
 
     def _filter_row(row: dict, etype: str) -> dict:
         archive_context = row.get('archive_context', '')
         filename = archive_context.replace('!/', '/').rstrip('/').split('/')[-1] if archive_context else row.get('name', '')
         result = {k: row.get(k, '') for k in _OUTPUT_FIELDS}
         result['name'] = filename
+        result['version'] = '1.0'
         if etype == 'FILE':
             result['path'] = _output_uri(row.get('uri', ''))
         elif etype == 'ARCHIVE':

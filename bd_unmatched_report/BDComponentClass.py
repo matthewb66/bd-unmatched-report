@@ -48,19 +48,39 @@ class BDComponentManager:
             version_url = ''
             if name in existing_custom:
                 comp_url = self._abs_url(existing_custom[name])
-                messages.append(f"INFO: '{name}' already exists as custom component — reusing")
-                version_url, existing_license = self._get_version_info(comp_url, '1.0')
-                if version_url and existing_license and existing_license != license_name:
+                version_name = row.get('_version_name', '1.0')
+                version_url = row.get('_version_url', '')
+                existing_license = row.get('_existing_license', '')
+                if not version_url:
+                    version_url, existing_license = self._get_version_info(comp_url, version_name)
+                if not version_url:
+                    # Version doesn't exist yet — create it on the existing component
+                    version_url = self._create_component_version(comp_url, version_name, license_url)
+                    if version_url:
+                        messages.append(
+                            f"INFO: created new version '{version_name}' on existing component '{name}'"
+                        )
+                    else:
+                        messages.append(
+                            f"FAILED: could not create version '{version_name}' for '{name}'"
+                        )
+                        continue
+                else:
                     messages.append(
-                        f"WARNING: '{name}' has license '{existing_license}' in Black Duck "
-                        f"but '{license_name}' was requested — "
+                        f"INFO: '{name}' already exists as custom component — reusing version '{version_name}'"
+                    )
+                if existing_license and existing_license != license_name:
+                    messages.append(
+                        f"WARNING: '{name}' version '{version_name}' has license '{existing_license}' "
+                        f"in Black Duck but '{license_name}' was requested — "
                         f"update the license manually in the Black Duck UI"
                     )
             else:
+                new_version_name = row.get('_version_name', '1.0') or '1.0'
                 payload: dict = {
                     'name': name,
                     'approvalStatus': 'UNREVIEWED',
-                    'version': {'versionName': '1.0'},
+                    'version': {'versionName': new_version_name},
                 }
                 if license_url:
                     payload['version']['license'] = {'license': license_url}
@@ -82,7 +102,8 @@ class BDComponentManager:
                     continue
 
                 comp_url = self._abs_url(location)
-                version_url, _ = self._get_version_info(comp_url, '1.0')
+                version_url, _ = self._get_version_info(comp_url, new_version_name)
+                messages.append(f"INFO: created new component '{name}' version '{new_version_name}'")
 
             # Step 2: verify version URL was resolved
             if not version_url:
@@ -153,6 +174,53 @@ class BDComponentManager:
                 break
 
         return result
+
+    def fetch_component_versions(self, components: dict[str, str]) -> dict[str, list[dict]]:
+        """
+        Given {name: comp_href}, return {name: [{name, href, license}, ...]} where
+        the list contains all available versions in API-returned order.
+        Components that cannot be fetched are mapped to an empty list.
+        """
+        result: dict[str, list[dict]] = {}
+        for name, comp_href in components.items():
+            url = f"{self._abs_url(comp_href)}/versions"
+            try:
+                resp = self._bd.session.get(url, headers={'Accept': _COMPONENT_CT})
+                resp.raise_for_status()
+                versions = []
+                for ver in resp.json().get('items', []):
+                    ver_name = ver.get('versionName', '')
+                    ver_href = ver.get('_meta', {}).get('href', '')
+                    license_display = ver.get('license', {}).get('licenseDisplay', '')
+                    if ver_name and ver_href:
+                        versions.append({'name': ver_name, 'href': ver_href, 'license': license_display})
+                result[name] = versions
+            except Exception as e:
+                print(f"WARNING: error fetching versions for component '{name}': {e}", file=sys.stderr)
+                result[name] = []
+        return result
+
+    def _create_component_version(self, comp_url: str, version_name: str, license_url: str) -> str:
+        """POST a new version to an existing component. Returns the version href, or '' on failure."""
+        payload: dict = {'versionName': version_name}
+        if license_url:
+            payload['license'] = {'license': license_url}
+        try:
+            resp = self._bd.session.post(
+                f"{comp_url}/versions",
+                json=payload,
+                headers={'Content-Type': _COMPONENT_CT},
+            )
+            resp.raise_for_status()
+            location = resp.headers.get('Location', '')
+            if location:
+                return self._abs_url(location)
+            # Fall back to lookup if no Location header returned
+            href, _ = self._get_version_info(comp_url, version_name)
+            return href
+        except Exception as e:
+            print(f"WARNING: error creating version '{version_name}' on {comp_url}: {e}", file=sys.stderr)
+        return ''
 
     def _get_version_info(self, comp_url: str, version_name: str) -> tuple[str, str]:
         """
