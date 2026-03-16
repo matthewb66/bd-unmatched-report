@@ -23,8 +23,8 @@ from the supplied CSV_FILE.
 3. **Fetch matched-files** — retrieves all matched-file URIs from the project version's `/matched-files` endpoint (paged, 1 000 per request).
 4. **Compute unmatched** — subtracts the matched-file URI set from the scan CSV URI set.
 5. **Report** — prints two filtered views of the unmatched URIs:
-   - Files sitting directly on disk (not inside any archive) with extensions `dll` or `exe`.
-   - JAR or ZIP archives found inside a single (non-nested) ZIP, deduplicated by filename.
+   - Unmatched files (not inside any archive) with binary extensions 'dll', 'exe', 'sys', 'drv', 'msi' etc.
+   - Top-level archives ('jar', 'war', 'ear', 'zip', 'tar', '7z' etc.), deduplicated by filename.
 6. **Act** — depending on the mode selected, either write the results to a CSV file, launch an interactive UI, or process a previously saved CSV in batch.
 
 ---

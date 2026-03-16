@@ -2,7 +2,7 @@ import csv
 import re
 import sys
 
-from blackduck import Client
+# from blackduck import Client
 from PyQt6.QtWidgets import QApplication, QDialog
 
 from .BDComponentClass import BDComponentManager
@@ -14,9 +14,9 @@ from .UIClass import ProjectVersionDialog, UnmatchedUI
 LICENSES_ACCEPT = 'application/vnd.blackducksoftware.component-detail-5+json'
 
 
-def _fetch_licenses(bd, conf) -> dict[str, str]:
+def _fetch_licenses(conf) -> dict[str, str]:
     """Return an ordered dict of {license_name: license_href} from Black Duck."""
-    base_url = f"{bd.base_url.rstrip('/')}/api/licenses"
+    base_url = f"{conf.bd.base_url.rstrip('/')}/api/licenses"
     headers = {'Accept': LICENSES_ACCEPT}
     limit = 1000
     offset = 0
@@ -26,7 +26,7 @@ def _fetch_licenses(bd, conf) -> dict[str, str]:
     while True:
         url = f"{base_url}?limit={limit}&offset={offset}"
         try:
-            res = bd.get_json(url, headers=headers)
+            res = conf.bd.get_json(url, headers=headers)
         except Exception as e:
             conf.logger.error(f"Error fetching licenses at offset {offset}: {e}")
             break
@@ -51,7 +51,8 @@ def _fetch_licenses(bd, conf) -> dict[str, str]:
 
     return dict(sorted(licenses.items()))
 
-DIRECT_FILE_EXTS = {'dll', 'exe'}
+DIRECT_FILE_EXTS = {'dll', 'exe', 'sys', 'drv', 'msi', 'msp', 'msix', 'appx', 'so', 'a', 'app', 'dylib', 'pkg', 'dmg'}
+ARCHIVE_EXTS = {'jar', 'war', 'ear', 'zip', 'tar', '7z', 'tgz', 'rar', 'deb', 'rpm'}
 
 
 def _uri_last_component(uri: str) -> str:
@@ -103,6 +104,7 @@ def process_batch_csv(conf):
         comp.name for comp in bom.complist.components
         if comp.data.get('componentType') == 'CUSTOM_COMPONENT'
     }
+    rows = []
     if bom_custom_names:
         before = len(rows)
         rows = [r for r in rows if r.get('name') not in bom_custom_names]
@@ -118,7 +120,7 @@ def process_batch_csv(conf):
         return
 
     conf.logger.info("Fetching license list from Black Duck ...")
-    licenses = _fetch_licenses(bom.bd, conf)
+    licenses = _fetch_licenses(conf)
 
     m = re.search(r'/projects/([0-9a-f-]{36})/versions/([0-9a-f-]{36})', bom.projver)
     if not m:
@@ -127,7 +129,7 @@ def process_batch_csv(conf):
     proj_id, ver_id = m.group(1), m.group(2)
 
     conf.logger.info(f"Processing {len(rows)} component(s) ...")
-    manager = BDComponentManager(bom.bd, proj_id, ver_id, licenses)
+    manager = BDComponentManager(conf.bd, proj_id, ver_id, licenses)
     messages = manager.create_and_add_components(rows)
 
     conf.logger.info("")
@@ -145,19 +147,15 @@ def main():
     conf.logger.info("BLACK DUCK UNMATCHED FILES REPORT - v1.0")
     conf.logger.info("")
 
+    conf.connect()
+
     if conf.unmatched_csv:
         process_batch_csv(conf)
         sys.exit(0)
 
     if conf.use_ui and (not conf.bd_project or not conf.bd_version):
-        bd = Client(
-            token=conf.bd_api,
-            base_url=conf.bd_url,
-            verify=(not conf.bd_trustcert),
-            timeout=60,
-        )
         _app = QApplication.instance() or QApplication(sys.argv)
-        dlg = ProjectVersionDialog(bd, conf.bd_project)
+        dlg = ProjectVersionDialog(conf.bd, conf.bd_project)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             conf.logger.info("No project/version selected. Exiting.")
             sys.exit(0)
@@ -177,7 +175,7 @@ def process(conf):
     conf.logger.info(f"  {bom.complist.count() - bom.complist.count_ignored()} active components")
     conf.logger.info("")
 
-    scan_data = ScanData(conf, bom.bd, bom.projver)
+    scan_data = ScanData(conf, conf.bd, bom.projver)
     # --- Report 1: unmatched direct files with dll/zip/exe extension ----------
     direct_of_interest = [
         uri for uri in scan_data.unmatched_uris
@@ -186,26 +184,26 @@ def process(conf):
     if direct_of_interest:
         conf.logger.info("")
         conf.logger.info(
-            f"UNMATCHED FILES (dll/exe, not in archive) ({len(direct_of_interest)}):"
+            f"UNMATCHED FILES (dll/exe/msi/msp/so etc., not in archive) ({len(direct_of_interest)}):"
         )
         for uri in direct_of_interest:
             conf.logger.info(f"  {uri.replace('%2F','').replace('file://','')}")
 
-    # --- Report 2: unmatched jar files inside (non-nested) zips ---------------
+    # --- Report 2: unmatched archive files inside (non-nested) zips ---------------
     # Deduplicate by archive filename — keep first raw URI seen for each unique name
     _seen_archives: dict[str, str] = {}
     for uri in scan_data.unmatched_uris:
-        if _is_single_zip(uri) and (_ext(_uri_last_component(uri)) == 'jar' or _ext(_uri_last_component(uri)) == 'zip'):
+        if _is_single_zip(uri) and (_ext(_uri_last_component(uri)) in ARCHIVE_EXTS):
             archive_name = _uri_last_component(uri)
             if archive_name not in _seen_archives:
                 _seen_archives[archive_name] = uri
 
-    archives_raw = list(_seen_archives.values())   # one URI per unique jar name
+    archives_raw = list(_seen_archives.values())   # one URI per unique archive name
     archives_list = [_output_uri(uri) for uri in archives_raw]
     if archives_list:
         conf.logger.info("")
         conf.logger.info(
-            f"UNMATCHED ARCHIVES (zip/jar) ({len(archives_list)}):"
+            f"UNMATCHED ARCHIVES (zip/jar/war/ear/tar etc.) ({len(archives_list)}):"
         )
         for uri in archives_list:
             conf.logger.info(f"  {uri}")
@@ -264,9 +262,9 @@ def process(conf):
     if conf.use_ui:
         conf.logger.info("")
         conf.logger.info("Fetching license list from Black Duck ...")
-        licenses = _fetch_licenses(bom.bd, conf)
+        licenses = _fetch_licenses(conf)
         conf.logger.info("Launching UI ...")
-        ui = UnmatchedUI(output_rows, licenses, conf.output_file, bom.bd, bom.projver)
+        ui = UnmatchedUI(output_rows, licenses, conf.output_file, conf.bd, bom.projver)
         ui.run()
         if ui.export_messages:
             conf.logger.info("")

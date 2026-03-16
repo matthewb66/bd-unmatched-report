@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+from blackduck import Client
 
 
 class Config:
@@ -9,6 +10,7 @@ class Config:
         self.bd_url = ''
         self.bd_trustcert = False
 
+        self.bd = None
         self.bd_project = ''
         self.bd_version = ''
         self.logger = None
@@ -126,3 +128,11 @@ class Config:
                 logger.addHandler(file_handler)
 
         return logger
+
+    def connect(self):
+        self.bd = Client(
+            token=self.bd_api,
+            base_url=self.bd_url,
+            verify=(not self.bd_trustcert),  # TLS certificate verification
+            timeout=60
+        )
