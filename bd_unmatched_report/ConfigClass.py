@@ -21,6 +21,7 @@ class Config:
         self.folders = False
         self.debug = False
         self.unmatched_files = []  # paths in scan not found in matched-files API
+        self.show_all = False
 
     def get_cli_args(self):
         parser = argparse.ArgumentParser(description='Black Duck unmatched files report', prog='bd-unmatched-report')
@@ -37,6 +38,7 @@ class Config:
         parser.add_argument("--output", help="Output CSV file for unmatched entries", default="unmatched.csv")
         parser.add_argument("--use_ui", help="Show interactive UI to select and license unmatched items", action='store_true')
         parser.add_argument("--unmatched_csv", help="Read unmatched entries from CSV and add as custom components to BOM (batch mode)", default="")
+        parser.add_argument("--show_all", help="Show all unmatched files and stop", action='store_true')
 
         args = parser.parse_args()
 
@@ -104,7 +106,10 @@ class Config:
         #
         # if args.folders == 'true':
         #     self.folders = True
-    
+
+        if args.show_all:
+            self.show_all = True
+
         if terminate:
             return False
         return True

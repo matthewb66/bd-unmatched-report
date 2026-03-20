@@ -82,11 +82,12 @@ CLI arguments take precedence over environment variables.
 
 ### Output and mode arguments
 
-| Argument | Default | Description |
-|---|---|---|
-| `--output FILE` | `unmatched.csv` | CSV file to write unmatched entries to (scan mode) |
-| `--use_ui` | off | Launch the interactive UI after the scan completes |
+| Argument               | Default | Description |
+|------------------------|---|---|
+| `--output FILE`        | `unmatched.csv` | CSV file to write unmatched entries to (scan mode) |
+| `--use_ui`             | off | Launch the interactive UI after the scan completes |
 | `--unmatched_csv FILE` | — | Batch mode: read a previously saved CSV and create/add components (cannot be combined with `--use_ui`) |
+| `--show_all`      | — | Show all unmatched files and stop |
 
 ### Logging arguments
 

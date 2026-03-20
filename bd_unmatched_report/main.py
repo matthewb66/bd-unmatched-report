@@ -1,6 +1,7 @@
 import csv
 import re
 import sys
+import os
 
 # from blackduck import Client
 from PyQt6.QtWidgets import QApplication, QDialog
@@ -180,6 +181,19 @@ def process(conf):
     conf.logger.info("")
 
     scan_data = ScanData(conf, conf.bd, bom.projver)
+
+    if conf.show_all:
+        print('\n\nALL UNMATCHED FILES:')
+        all_uris = {
+            uri.split('#')[0] for uri in scan_data.unmatched_uris
+            if _is_direct(uri)
+        }
+        for uri in all_uris:
+            outuri = _output_uri(uri)
+            if not os.path.isdir(outuri):
+                print(outuri)
+        return
+
     # --- Report 1: unmatched direct files with dll/zip/exe extension ----------
     direct_of_interest = [
         uri for uri in scan_data.unmatched_uris
